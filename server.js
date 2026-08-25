@@ -11,7 +11,7 @@ if (!connectionString) {
 }
 const pool = new Pool({
   connectionString,
-  ssl: connectionString && connectionString.includes('railway') ? { rejectUnauthorized: false } : false,
+  ssl: connectionString && /sslmode=require/.test(connectionString) ? { rejectUnauthorized: false } : false,
 });
 
 async function initDb() {
