@@ -82,6 +82,48 @@ app.delete('/api/kv/:key', async (req, res) => {
   }
 });
 
+app.post('/api/notify-score', async (req, res) => {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  const chatIds = (process.env.TELEGRAM_CHAT_ID || '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (!token || chatIds.length === 0) return res.json({ ok: false, skipped: true });
+  const { institution, sectionNo, sectionTitle, evaluator, score, maxScore, action } = req.body || {};
+  if (!institution || !sectionNo) return res.status(400).json({ error: 'ma\'lumot yetarli emas' });
+  const actionLabel = action === 'edit' ? '✏️ Tahrirlandi' : '🆕 Yangi baholash';
+  const when = new Date().toLocaleString('uz-UZ', { timeZone: 'Asia/Tashkent' });
+  const text = `📊 *${actionLabel}*\n\n🏥 Muassasa: *${institution}*\n📋 Bo'lim: ${sectionNo}. ${sectionTitle || ''}\n👤 Baholovchi: ${evaluator || 'noma\'lum'}\n⭐ Ball: *${score}/${maxScore}*\n🕒 ${when}`;
+  try {
+    await Promise.all(
+      chatIds.map((cid) =>
+        fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chat_id: cid, text, parse_mode: 'Markdown' }),
+        })
+      )
+    );
+    res.json({ ok: true });
+  } catch (e) {
+    console.error('Telegram xabar yuborishda xato', e);
+    res.json({ ok: false, error: e.message });
+  }
+});
+
+// Vaqtinchalik yordamchi: bot tokenini sozlagandan so'ng chat_id'ni topish uchun.
+// Foydalanish: botga xabar yuboring (yoki guruhga qo'shing va yozing), keyin ushbu manzilni oching:
+// https://<domen>/api/telegram-chatid-helper?key=<TELEGRAM_BOT_TOKEN ning birinchi 12 belgisi>
+app.get('/api/telegram-chatid-helper', async (req, res) => {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  if (!token) return res.status(400).json({ error: 'TELEGRAM_BOT_TOKEN sozlanmagan' });
+  if (req.query.key !== token.slice(0, 12)) return res.status(403).json({ error: 'ruxsat yo\'q' });
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${token}/getUpdates`);
+    const j = await r.json();
+    res.json(j);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 app.get('*', (req, res) => {
   res.sendFile(path.join(__dirname, 'index.html'));
 });
