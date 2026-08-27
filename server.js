@@ -296,11 +296,11 @@ app.post('/api/notify-score', requireAuth(['evaluator', 'super_admin']), async (
   const token = process.env.TELEGRAM_BOT_TOKEN;
   const chatIds = (process.env.TELEGRAM_CHAT_ID || '').split(',').map((s) => s.trim()).filter(Boolean);
   if (!token || chatIds.length === 0) return res.json({ ok: false, skipped: true });
-  const { institution, sectionNo, sectionTitle, evaluator, score, maxScore, action } = req.body || {};
+  const { institution, sectionNo, sectionTitle, evaluator, score, maxScore, action, date } = req.body || {};
   if (!institution || !sectionNo) return res.status(400).json({ error: 'ma\'lumot yetarli emas' });
   const actionLabel = action === 'edit' ? '✏️ Tahrirlandi' : '🆕 Yangi baholash';
   const when = new Date().toLocaleString('uz-UZ', { timeZone: 'Asia/Tashkent' });
-  const text = `📊 *${actionLabel}*\n\n🏥 Muassasa: *${institution}*\n📋 Bo'lim: ${sectionNo}. ${sectionTitle || ''}\n👤 Baholovchi: ${evaluator || 'noma\'lum'}\n⭐ Ball: *${score}/${maxScore}*\n🕒 ${when}`;
+  const text = `📊 *${actionLabel}*\n\n🏥 Muassasa: *${institution}*\n📋 Bo'lim: ${sectionNo}. ${sectionTitle || ''}\n👤 Baholovchi: ${evaluator || 'noma\'lum'}\n📅 Kun: *${date || '—'}*\n⭐ Kunlik ball: *${score}/${maxScore}*\n🕒 ${when}`;
   try {
     await Promise.all(
       chatIds.map((cid) =>
