@@ -42,9 +42,11 @@ async function initDb() {
       role TEXT NOT NULL,
       name TEXT NOT NULL,
       g TEXT,
+      inst TEXT,
       created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );
   `);
+  await pool.query(`ALTER TABLE app_users ADD COLUMN IF NOT EXISTS inst TEXT;`);
   const r = await pool.query('SELECT COUNT(*)::int AS c FROM app_users');
   if (r.rows[0].c === 0) {
     for (const u of DEFAULT_USERS) {
@@ -69,6 +71,7 @@ function createSession(user) {
     role: user.role,
     name: user.name,
     g: user.g,
+    inst: user.inst,
     expiresAt: Date.now() + SESSION_TTL_MS,
   });
   return token;
@@ -148,7 +151,7 @@ app.post('/api/login', loginRateLimit, async (req, res) => {
     const ok = await bcrypt.compare(password, u.password_hash);
     if (!ok) return res.status(401).json({ error: 'Login yoki parol noto\'g\'ri' });
     const token = createSession(u);
-    res.json({ token, username: u.username, role: u.role, name: u.name, g: u.g });
+    res.json({ token, username: u.username, role: u.role, name: u.name, g: u.g, inst: u.inst });
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: 'server xatosi' });
@@ -163,13 +166,13 @@ app.post('/api/logout', (req, res) => {
 });
 
 app.get('/api/me', requireAuth(), (req, res) => {
-  res.json({ username: req.user.username, role: req.user.role, name: req.user.name, g: req.user.g });
+  res.json({ username: req.user.username, role: req.user.role, name: req.user.name, g: req.user.g, inst: req.user.inst });
 });
 
 // ---- Admin: foydalanuvchilarni boshqarish (faqat super_admin) ----
 app.get('/api/admin/users', requireAuth(['super_admin']), async (req, res) => {
   try {
-    const r = await pool.query('SELECT username, role, name, g FROM app_users ORDER BY username');
+    const r = await pool.query('SELECT username, role, name, g, inst FROM app_users ORDER BY username');
     res.json({ users: r.rows });
   } catch (e) {
     res.status(500).json({ error: 'server xatosi' });
@@ -177,24 +180,26 @@ app.get('/api/admin/users', requireAuth(['super_admin']), async (req, res) => {
 });
 
 app.post('/api/admin/users', requireAuth(['super_admin']), async (req, res) => {
-  const { username, password, role, name, g } = req.body || {};
+  const { username, password, role, name, g, inst } = req.body || {};
   if (!username || !USERNAME_RE.test(username)) return res.status(400).json({ error: 'Login noto\'g\'ri (2-40 belgi, harf/raqam/._-)' });
-  if (!role || !['evaluator', 'leader', 'super_admin'].includes(role)) return res.status(400).json({ error: 'Rol noto\'g\'ri' });
+  if (!role || !['evaluator', 'leader', 'super_admin', 'institution'].includes(role)) return res.status(400).json({ error: 'Rol noto\'g\'ri' });
   if (!name) return res.status(400).json({ error: 'Nomi kiritilishi shart' });
+  if (role === 'institution' && !inst) return res.status(400).json({ error: 'Muassasa tanlanishi shart' });
   try {
     const existing = await pool.query('SELECT username FROM app_users WHERE username = $1', [username]);
     const gVal = role === 'evaluator' ? (g || null) : null;
+    const instVal = role === 'institution' ? (inst || null) : null;
     if (existing.rows.length > 0) {
       if (password) {
         const hash = await bcrypt.hash(password, 10);
-        await pool.query('UPDATE app_users SET password_hash=$1, role=$2, name=$3, g=$4 WHERE username=$5', [hash, role, name, gVal, username]);
+        await pool.query('UPDATE app_users SET password_hash=$1, role=$2, name=$3, g=$4, inst=$5 WHERE username=$6', [hash, role, name, gVal, instVal, username]);
       } else {
-        await pool.query('UPDATE app_users SET role=$1, name=$2, g=$3 WHERE username=$4', [role, name, gVal, username]);
+        await pool.query('UPDATE app_users SET role=$1, name=$2, g=$3, inst=$4 WHERE username=$5', [role, name, gVal, instVal, username]);
       }
     } else {
       if (!password) return res.status(400).json({ error: 'Yangi foydalanuvchi uchun parol kerak' });
       const hash = await bcrypt.hash(password, 10);
-      await pool.query('INSERT INTO app_users (username, password_hash, role, name, g) VALUES ($1,$2,$3,$4,$5)', [username, hash, role, name, gVal]);
+      await pool.query('INSERT INTO app_users (username, password_hash, role, name, g, inst) VALUES ($1,$2,$3,$4,$5,$6)', [username, hash, role, name, gVal, instVal]);
     }
     res.json({ ok: true });
   } catch (e) {
@@ -239,13 +244,24 @@ app.get('/api/kv/:key', async (req, res) => {
   }
 });
 
+function canWriteKey(key, role) {
+  if (ADMIN_ONLY_KEYS.has(key)) return role === 'super_admin';
+  if (key === 'scores' || key.startsWith('files_')) return role === 'evaluator' || role === 'super_admin';
+  return true;
+}
+function canDeleteKey(key, role) {
+  if (ADMIN_ONLY_KEYS.has(key)) return role === 'super_admin';
+  if (key === 'scores' || key.startsWith('files_')) return role === 'super_admin';
+  return true;
+}
+
 app.put('/api/kv/:key', requireAuth(), async (req, res) => {
   const { key } = req.params;
   const { value } = req.body || {};
   if (!KEY_RE.test(key)) return res.status(400).json({ error: 'Noto\'g\'ri kalit' });
   if (typeof value !== 'string') return res.status(400).json({ error: 'value satr (string) bo\'lishi kerak' });
   if (Buffer.byteLength(value, 'utf8') > 6 * 1024 * 1024) return res.status(413).json({ error: 'qiymat juda katta' });
-  if (ADMIN_ONLY_KEYS.has(key) && req.user.role !== 'super_admin') {
+  if (!canWriteKey(key, req.user.role)) {
     return res.status(403).json({ error: 'Bu amal uchun ruxsat yo\'q' });
   }
   try {
@@ -264,7 +280,7 @@ app.put('/api/kv/:key', requireAuth(), async (req, res) => {
 app.delete('/api/kv/:key', requireAuth(), async (req, res) => {
   const { key } = req.params;
   if (!KEY_RE.test(key)) return res.status(400).json({ error: 'Noto\'g\'ri kalit' });
-  if (ADMIN_ONLY_KEYS.has(key) && req.user.role !== 'super_admin') {
+  if (!canDeleteKey(key, req.user.role)) {
     return res.status(403).json({ error: 'Bu amal uchun ruxsat yo\'q' });
   }
   try {
@@ -276,7 +292,7 @@ app.delete('/api/kv/:key', requireAuth(), async (req, res) => {
   }
 });
 
-app.post('/api/notify-score', requireAuth(), async (req, res) => {
+app.post('/api/notify-score', requireAuth(['evaluator', 'super_admin']), async (req, res) => {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   const chatIds = (process.env.TELEGRAM_CHAT_ID || '').split(',').map((s) => s.trim()).filter(Boolean);
   if (!token || chatIds.length === 0) return res.json({ ok: false, skipped: true });
