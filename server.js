@@ -335,6 +335,191 @@ app.get('*', (req, res) => {
   res.sendFile(path.join(__dirname, 'index.html'));
 });
 
+// ==== Kunlik eslatma, oylik hisobot, zaxira nusxa va xatolik monitoringi ====
+// Bularning barchasi ALOHIDA Railway xizmati talab qilmaydi — shu serverning o'zi ichida ishlaydi.
+const DEFAULT_INSTITUTIONS = [
+  'Buxoro shahar tug‘ruq kompleksi','Respublika shoshilinch tibbiy yordam ilmiy markazi Buxoro filiali','Respublika ixtisoslashtirilgan onkologiya va radiologiya ilmiy-amaliy markazi Buxoro viloyat filiali','Buxoro viloyat ko‘p tarmoqli tibbiyot markazi','Buxoro viloyat bolalar ko‘p tarmoqli tibbiyot markazi','“Buxoro viloyat tibbiy diagnostika” markazi','Buxoro viloyat OITSga qarshi kurash markazi','Buxoro viloyat qon quyish stansiyasi','Respublika ixtisoslashtirilgan ona va bola salomatligi ilmiy-amaliy tibbiyot markazi Buxoro viloyat filiali','Respublika ixtisoslashtirilgan ruhiy salomatlik ilmiy-amaliy tibbiyot markazining psixiatriya xizmati bo‘yicha Buxoro viloyati','Buxoro viloyat ftiziatriya va pulmonologiya markazi','Respublika ixtisoslashtirilgan dermatovenerologiya va kosmetologiya ilmiy-amaliy tibbiyot markazining Buxoro viloyat filiali','Buxoro viloyat endokrinologiya dispanseri','Respublika ixtisoslashtirilgan kardiologiya ilmiy-amaliy tibbiyot markazining Buxoro viloyat mintaqaviy filiali','Respublika ixtisoslashtirilgan ruhiy salomatlik ilmiy-amaliy tibbiyot markazining narkologiya xizmati bo‘yicha Buxoro viloyati','Buxoro viloyat yuqumli kasalliklar shifoxonasi','Respublika ixtisoslashtirilgan ko‘z mikroxirurgiyasi ilmiy-amaliy tibbiyot markazining Buxoro viloyat filiali','Buxoro viloyat stomatologiya poliklinikasi','Buxoro viloyat ixtisoslashtirilgan bolalar stomatologiya markazi','Buxoro viloyat bolalar ftiziatriya sihatgohi','Buxoro viloyat ftiziatriya sihatgohi','Respublika tez tibbiy yordam markazi Buxoro viloyati filiali','Respublika sud tibbiy ekspertiza ilmiy-amaliy markazi Buxoro filiali','Buxoro viloyat patanatomiya byurosi','Buxoro shahar tibbiyot birlashmasi','Kogon shahar tibbiyot birlashmasi','Olot tuman tibbiyot birlashmasi','Qorako‘l tuman tibbiyot birlashmasi','Peshku tuman tibbiyot birlashmasi','Romitan tuman tibbiyot birlashmasi','Kogon tuman tibbiyot birlashmasi','Qorovulbozor tuman tibbiyot birlashmasi','Buxoro tuman tibbiyot birlashmasi','Vobkent tuman tibbiyot birlashmasi','G‘ijduvon tuman tibbiyot birlashmasi','Shofirkon tuman tibbiyot birlashmasi','Jondor tuman tibbiyot birlashmasi'
+];
+const SECTION_META = [
+  {no:1,max:5,c:5},{no:2,max:5,c:4},{no:3,max:5,c:4},{no:4,max:5,c:5},{no:5,max:5,c:3},
+  {no:6,max:5,c:3},{no:7,max:5,c:3},{no:8,max:5,c:4},{no:9,max:5,c:5},{no:10,max:5,c:4},
+  {no:11,max:5,c:4},{no:12,max:5,c:3},{no:13,max:5,c:5},{no:14,max:5,c:7},{no:15,max:5,c:3},
+  {no:16,max:5,c:2},{no:17,max:5,c:3},{no:18,max:5,c:4},{no:19,max:5,c:3},{no:20,max:5,c:3},
+];
+const TOTAL_SECTIONS = SECTION_META.length;
+
+async function sendTelegramText(text) {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  const chatIds = (process.env.TELEGRAM_CHAT_ID || '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (!token || chatIds.length === 0) return;
+  await Promise.all(
+    chatIds.map((cid) =>
+      fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: cid, text, parse_mode: 'Markdown' }),
+      }).catch((e) => console.error('Telegram xabar yuborishda xato:', e.message))
+    )
+  );
+}
+
+async function sendTelegramDocument(filename, content, caption) {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  const chatIds = (process.env.TELEGRAM_CHAT_ID || '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (!token || chatIds.length === 0) return;
+  for (const cid of chatIds) {
+    try {
+      const form = new FormData();
+      form.append('chat_id', cid);
+      if (caption) form.append('caption', caption);
+      form.append('document', new Blob([content], { type: 'application/json' }), filename);
+      await fetch(`https://api.telegram.org/bot${token}/sendDocument`, { method: 'POST', body: form });
+    } catch (e) {
+      console.error('Telegram fayl yuborishda xato:', e.message);
+    }
+  }
+}
+
+async function getInstitutionsList() {
+  try {
+    const r = await pool.query("SELECT value FROM kv_store WHERE key = 'admin_config'");
+    if (r.rows.length) {
+      const cfg = JSON.parse(r.rows[0].value);
+      if (Array.isArray(cfg.institutions) && cfg.institutions.length) return cfg.institutions;
+    }
+  } catch (e) {}
+  return DEFAULT_INSTITUTIONS;
+}
+
+async function getScoresObj() {
+  try {
+    const r = await pool.query("SELECT value FROM kv_store WHERE key = 'scores'");
+    return r.rows.length ? JSON.parse(r.rows[0].value) : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function dailyScoreFromEntry(entry, meta) {
+  if (!entry || !entry.submitted) return 0;
+  const vals = entry.levels || Array(meta.c).fill(0);
+  return Math.round(meta.max * (vals.reduce((a, b) => a + b, 0) / (2 * meta.c)));
+}
+
+function tashkentParts(date) {
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Tashkent',
+    hour12: false,
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+  });
+  const parts = Object.fromEntries(fmt.formatToParts(date).map((p) => [p.type, p.value]));
+  return parts;
+}
+
+async function runDailyReminder() {
+  const institutions = await getInstitutionsList();
+  const scores = await getScoresObj();
+  const p = tashkentParts(new Date());
+  const today = `${p.year}-${p.month}-${p.day}`;
+  const missing = [];
+  institutions.forEach((name, idx) => {
+    let done = 0;
+    for (const m of SECTION_META) {
+      const entry = scores[`d:${idx}:${m.no}:${today}`];
+      if (entry && entry.submitted) done++;
+    }
+    if (done < TOTAL_SECTIONS) missing.push({ name, done });
+  });
+  if (missing.length === 0) {
+    await sendTelegramText(`✅ *${today}* — barcha muassasalar uchun barcha 20 bo'lim to'liq baholandi.`);
+    return;
+  }
+  const lines = missing.slice(0, 30).map((m) => `• ${m.name} (${m.done}/${TOTAL_SECTIONS})`).join('\n');
+  const more = missing.length > 30 ? `\n… va yana ${missing.length - 30} ta muassasa` : '';
+  await sendTelegramText(`⏰ *Kunlik eslatma — ${today}*\n\nHali to'liq baholanmagan muassasalar (${missing.length} ta):\n${lines}${more}`);
+}
+
+async function runMonthlyReport() {
+  const institutions = await getInstitutionsList();
+  const scores = await getScoresObj();
+  const now = new Date();
+  const prev = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1));
+  const monthStr = `${prev.getUTCFullYear()}-${String(prev.getUTCMonth() + 1).padStart(2, '0')}`;
+  const rows = institutions.map((name, idx) => {
+    let total = 0;
+    for (const m of SECTION_META) {
+      const prefix = `d:${idx}:${m.no}:${monthStr}-`;
+      Object.keys(scores).forEach((k) => {
+        if (k.startsWith(prefix)) total += dailyScoreFromEntry(scores[k], m);
+      });
+    }
+    return { name, total };
+  }).sort((a, b) => b.total - a.total);
+  const lines = rows.slice(0, 40).map((r, i) => `${i + 1}. ${r.name} — *${r.total}* ball`).join('\n');
+  const more = rows.length > 40 ? `\n… va yana ${rows.length - 40} ta muassasa` : '';
+  await sendTelegramText(`🗓️ *Oylik hisobot — ${monthStr}*\n\nMuassasalar reytingi (kunlik ballar yig'indisi):\n${lines}${more}`);
+}
+
+async function runDailyBackup() {
+  try {
+    const scores = await pool.query("SELECT value FROM kv_store WHERE key = 'scores'");
+    const adminCfg = await pool.query("SELECT value FROM kv_store WHERE key = 'admin_config'");
+    const users = await pool.query('SELECT username, role, name, g, inst FROM app_users ORDER BY username');
+    const backup = {
+      exported_at: new Date().toISOString(),
+      scores: scores.rows.length ? JSON.parse(scores.rows[0].value) : {},
+      admin_config: adminCfg.rows.length ? JSON.parse(adminCfg.rows[0].value) : null,
+      users: users.rows,
+    };
+    const p = tashkentParts(new Date());
+    const filename = `kpi-backup-${p.year}-${p.month}-${p.day}.json`;
+    await sendTelegramDocument(filename, JSON.stringify(backup, null, 2), `📦 Kunlik zaxira nusxa — ${p.year}-${p.month}-${p.day}`);
+  } catch (e) {
+    console.error('Zaxira nusxa yaratishda xato:', e.message);
+    await sendTelegramText(`⚠️ Kunlik zaxira nusxa yaratishda xatolik yuz berdi: ${e.message}`);
+  }
+}
+
+let lastCrashAlertAt = 0;
+function alertOnCrash(kind, err) {
+  const now = Date.now();
+  if (now - lastCrashAlertAt < 60000) return;
+  lastCrashAlertAt = now;
+  sendTelegramText(`🚨 *Server xatosi* (${kind})\n\n\`${String(err && err.stack ? err.stack : err).slice(0, 500)}\``).catch(() => {});
+}
+process.on('uncaughtException', (err) => { console.error('uncaughtException:', err); alertOnCrash('uncaughtException', err); });
+process.on('unhandledRejection', (err) => { console.error('unhandledRejection:', err); alertOnCrash('unhandledRejection', err); });
+
+let lastReminderDate = null;
+let lastBackupDate = null;
+let lastMonthlyReportDate = null;
+setInterval(() => {
+  const p = tashkentParts(new Date());
+  const dateStr = `${p.year}-${p.month}-${p.day}`;
+  if (p.hour === '09' && p.minute < '05' && lastReminderDate !== dateStr) {
+    lastReminderDate = dateStr;
+    runDailyReminder().catch((e) => console.error('runDailyReminder xato:', e.message));
+  }
+  if (p.hour === '02' && p.minute < '05' && lastBackupDate !== dateStr) {
+    lastBackupDate = dateStr;
+    runDailyBackup().catch((e) => console.error('runDailyBackup xato:', e.message));
+  }
+  if (p.day === '01' && p.hour === '09' && p.minute >= '05' && p.minute < '10' && lastMonthlyReportDate !== dateStr) {
+    lastMonthlyReportDate = dateStr;
+    runMonthlyReport().catch((e) => console.error('runMonthlyReport xato:', e.message));
+  }
+}, 2 * 60 * 1000);
+
+app.post('/api/admin/run-daily-reminder', requireAuth(['super_admin']), async (req, res) => {
+  try { await runDailyReminder(); res.json({ ok: true }); } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.post('/api/admin/run-monthly-report', requireAuth(['super_admin']), async (req, res) => {
+  try { await runMonthlyReport(); res.json({ ok: true }); } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.post('/api/admin/run-backup', requireAuth(['super_admin']), async (req, res) => {
+  try { await runDailyBackup(); res.json({ ok: true }); } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 initDb()
   .then(() => {
     app.listen(PORT, () => console.log(`Buxoro KPI server ${PORT}-portda ishga tushdi`));
